@@ -30,16 +30,45 @@ async function docx(buf) {
   throw new Error('no encontré el texto');
 }
 
-/* PDF: cada trozo trae su posición; se reparte en columnas para dejar el acorde sobre su sílaba */
+/* PDF: no trae espacios, sino el lugar de cada trozo en la hoja. Cada acorde va sobre la letra que tiene debajo. */
+// Cuánto mide cada letra en Arial, la de siempre en Google Docs (los Android no la traen). Con otra letra, un acorde se corre a lo más una.
+const MIDE = {}; for (const [n, ls] of Object.entries({"191": "'", "222": "ijl‘’", "260": "|", "278": " !,./:;I[\\]ftíÍ", "333": "()-`r¡“”", "334": "{}", "355": "\"", "365": "º", "370": "ª", "389": "*", "400": "°", "469": "^", "500": "Jcksvxyzç♯", "556": "#$0123456789?L_abdeghnopquáéóúüñãõâêôà–", "584": "+<=>~", "611": "FTZ¿", "667": "&ABEKPSVXYÁÉÃÂÊÀ", "722": "CDHNRUwÚÜÑÇ", "750": "♭", "778": "GOQÓÕÔ", "833": "Mm", "889": "%", "944": "W", "1000": "—…", "1015": "@"})) for (const l of ls) MIDE[l] = +n;
+const mide = (l) => MIDE[l] ?? 556;
+/** Dónde queda el centro de cada letra de un trozo, repartiendo su ancho según lo que mide cada letra (una «i» es más angosta que una «m»). */
+function centros(x) {
+  const ls = [...x.str], k = x.width / (ls.reduce((n, l) => n + mide(l), 0) || 1); let va = x.transform[4];
+  return ls.map((ch) => { const w = mide(ch) * k, c = { ch, x: va + w / 2 }; va += w; return c; });
+}
+/** Renglón de letra: los trozos seguidos, con un espacio donde hay un hueco. */
+function deLetra(w) {
+  const out = []; let fin = null;
+  for (const x of w) { const alto = Math.abs(x.transform[3]) || 10; if (fin != null && x.transform[4] - fin > alto * 0.15 && out.at(-1)?.ch !== ' ' && x.str[0] !== ' ') out.push({ ch: ' ', x: (fin + x.transform[4]) / 2 }); out.push(...centros(x)); fin = x.transform[4] + x.width; }
+  return out;
+}
+/** Renglón de acordes sobre un renglón de letra. */
+function deAcordes(w, letra) {
+  const ac = []; for (const x of w) { let previo = ' '; for (const c of centros(x)) { if (c.ch !== ' ') { if (previo === ' ') ac.push({ t: '', x: c.x }); ac.at(-1).t += c.ch; } previo = c.ch; } }
+  const ultima = letra.at(-1), ancho = letra.length > 1 ? (ultima.x - letra[0].x) / (letra.length - 1) : 6; let s = '';
+  for (const a of ac) {
+    let c = 0; if (a.x > ultima.x + ancho / 2) c = letra.length - 1 + Math.round((a.x - ultima.x) / ancho); else letra.forEach((l, i) => { if (Math.abs(l.x - a.x) < Math.abs(letra[c].x - a.x)) c = i; });
+    s = s.padEnd(Math.max(c, s ? s.length + 1 : 0)) + a.t;
+  }
+  return s;
+}
 async function pdf(buf) {
-  const lib = await import('./pdf.min.mjs?v=my3lwr48'); lib.GlobalWorkerOptions.workerSrc = './pdf.worker.min.mjs?v=my3lwr48';
+  const lib = await import('./pdf.min.mjs?v=my3mps0v'); lib.GlobalWorkerOptions.workerSrc = './pdf.worker.min.mjs?v=my3mps0v';
   const doc = await lib.getDocument({ data: buf, isEvalSupported: false }).promise, out = [];
   for (let n = 1; n <= Math.min(doc.numPages, 6); n++) {
     const it = (await (await doc.getPage(n)).getTextContent()).items.filter((x) => x.str && x.str.trim());
     if (!it.length) continue;
     const anchos = it.filter((x) => x.str.length > 3).map((x) => x.width / x.str.length).sort((a, b) => a - b), ch = anchos[anchos.length >> 1] || 6, x0 = Math.min(...it.map((x) => x.transform[4])), filas = [];
     for (const x of it.sort((a, b) => b.transform[5] - a.transform[5])) { const f = filas.find((q) => Math.abs(q.y - x.transform[5]) < 3); if (f) f.w.push(x); else filas.push({ y: x.transform[5], w: [x] }); }
-    for (const f of filas) { let s = ''; for (const x of f.w.sort((a, b) => a.transform[4] - b.transform[4])) { const c = Math.round((x.transform[4] - x0) / ch); s = (c > s.length ? s.padEnd(c) : s) + x.str; } out.push(s); }
+    for (const f of filas) { f.w.sort((a, b) => a.transform[4] - b.transform[4]); f.crudo = f.w.map((x) => x.str).join(' '); f.ac = esAcordes(f.crudo); f.tab = /[-–]{3}|\|.*[-–]/.test(f.crudo); }
+    const rejilla = (f) => { let s = ''; for (const x of f.w) { const c = Math.round((x.transform[4] - x0) / ch); s = (c > s.length ? s.padEnd(c) : s) + x.str; } return s; };
+    filas.forEach((f, i) => {
+      const sig = filas[i + 1], alto = Math.abs(f.w[0].transform[3]) || 12, conLetra = f.ac && sig && !sig.ac && !sig.tab && f.y - sig.y < alto * 2.5;
+      out.push(conLetra ? deAcordes(f.w, deLetra(sig.w)) : f.ac || f.tab ? rejilla(f) : deLetra(f.w).map((c) => c.ch).join(''));
+    });
     out.push('');
   }
   return out.join('\n');
@@ -82,7 +111,7 @@ async function mostrar(d, abrir) {
     informe.push(linea);
   }
   if (!d.texto && !d.titulo && !d.enlace && !d.archivos.length) { caja.append(nodo('div', 'No llegó nada: ni texto ni archivos.', 'caja')); informe.push('vacío'); }
-  const copiar = nodo('button', 'Copiar resultado'); copiar.onclick = async () => { await navigator.clipboard.writeText(`Prueba Compartir my3lwr48 (${d.por})\n` + informe.join('\n')); copiar.textContent = 'Copiado'; };
+  const copiar = nodo('button', 'Copiar resultado'); copiar.onclick = async () => { await navigator.clipboard.writeText(`Prueba Compartir my3mps0v (${d.por})\n` + informe.join('\n')); copiar.textContent = 'Copiado'; };
   const borrar = nodo('button', 'Borrar lo que llegó', 'otro'); borrar.onclick = async () => { await caches.delete(CAJA); history.replaceState(null, '', './'); caja.textContent = ''; };
   caja.append(copiar, borrar, nodo('p', '«Copiar resultado» no lleva la canción ni el nombre del archivo: solo tipos, tamaños y cuentas.'));
   document.body.dataset.listo = '1';
